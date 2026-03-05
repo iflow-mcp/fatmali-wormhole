@@ -35,7 +35,7 @@ export interface KnowledgeObject {
     knowledge_type: KnowledgeType;
     title: string;
     content: string;
-    source_event_id: number;
+    source_event_id: number | null;
     confidence: number;
     created_at: number;
     metadata: string | null;

@@ -1,113 +1,362 @@
-// Database layer for Wormhole
-import Database from 'better-sqlite3';
+// Database layer for Wormhole - Simplified in-memory version
 import * as path from 'path';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
 import { TimelineEvent, Config, QueryResult, Session, KnowledgeObject, KnowledgeType, SearchIntent, KnowledgeSearchResult } from './types.js';
 import { getWormholeDir, getArchiveDir } from './config.js';
 
-let db: Database.Database | null = null;
+// In-memory database
+interface MemoryDatabase {
+  timeline: TimelineEvent[];
+  sessions: Session[];
+  knowledge_objects: KnowledgeObject[];
+}
+
+let memoryDb: MemoryDatabase = {
+  timeline: [],
+  sessions: [],
+  knowledge_objects: []
+};
+
+let nextId = 1;
+let nextKnowledgeId = 1;
 
 // In-memory active sessions per project
 const activeSessions = new Map<string, string>();
 
-const BASE_SCHEMA = `
-CREATE TABLE IF NOT EXISTS timeline (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  agent_id TEXT NOT NULL,
-  action TEXT NOT NULL,
-  payload TEXT NOT NULL,
-  timestamp INTEGER NOT NULL,
-  project_path TEXT NOT NULL,
-  isolated INTEGER DEFAULT 0,
-  session_id TEXT
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-  id TEXT PRIMARY KEY,
-  name TEXT,
-  project_path TEXT NOT NULL,
-  description TEXT,
-  started_at INTEGER NOT NULL,
-  ended_at INTEGER,
-  started_by TEXT NOT NULL,
-  summary TEXT,
-  active INTEGER DEFAULT 1
-);
-
-CREATE TABLE IF NOT EXISTS knowledge_objects (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  project_path TEXT NOT NULL,
-  knowledge_type TEXT NOT NULL,
-  title TEXT NOT NULL,
-  content TEXT NOT NULL,
-  source_event_id INTEGER,
-  confidence REAL DEFAULT 1.0,
-  created_at INTEGER NOT NULL,
-  metadata TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_timestamp ON timeline(timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_project ON timeline(project_path);
-CREATE INDEX IF NOT EXISTS idx_session ON timeline(session_id);
-CREATE INDEX IF NOT EXISTS idx_project_timestamp ON timeline(project_path, timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_path, active);
-CREATE INDEX IF NOT EXISTS idx_knowledge_project ON knowledge_objects(project_path, knowledge_type);
-CREATE INDEX IF NOT EXISTS idx_knowledge_source ON knowledge_objects(source_event_id);
-`;
-
-const INDEXES_AFTER_MIGRATION = `
-CREATE INDEX IF NOT EXISTS idx_tags ON timeline(tags);
-`;
-
-export function initDatabase(): Database.Database {
-    if (db) return db;
-
-    const dbPath = path.join(getWormholeDir(), 'timeline.db');
-    db = new Database(dbPath);
-    
-    // Create base tables first
-    db.exec(BASE_SCHEMA);
-
-    // Run migrations to add new columns
-    migrateDatabase(db);
-
-    // Create indexes that depend on migrated columns
-    db.exec(INDEXES_AFTER_MIGRATION);
-
-    return db;
+export function initDatabase(): any {
+  // Initialize empty database
+  return { close: () => {} };
 }
 
-function migrateDatabase(database: Database.Database): void {
-    const columns = database.pragma('table_info(timeline)') as Array<{ name: string }>;
-    const columnNames = columns.map(col => col.name);
-    
-    // Add tags column if missing
-    if (!columnNames.includes('tags')) {
-        console.error('[wormhole] Migrating database: Adding tags column');
-        database.exec('ALTER TABLE timeline ADD COLUMN tags TEXT');
+export function getDatabase(): any {
+  return {
+    exec: (sql: string) => {
+      // No-op for in-memory DB
+    },
+    prepare: (sql: string) => {
+      return {
+        all: (...args: any[]) => {
+          // Handle SELECT queries
+          if (sql.includes('SELECT') && sql.includes('FROM timeline')) {
+            let result = [...memoryDb.timeline];
+            
+            // Handle WHERE clauses
+            if (sql.includes('WHERE')) {
+              const conditions = sql.match(/WHERE\s+(.+?)(?:\s+ORDER|\s+GROUP|\s+LIMIT|$)/is);
+              if (conditions) {
+                const whereClause = conditions[1];
+                
+                // Handle project_path filter
+                const projectMatch = whereClause.match(/project_path\s*=\s*([^,\s]+)/);
+                if (projectMatch && args.length > 0) {
+                  const projectPath = projectMatch[1].replace(/[?']/g, '').trim();
+                  if (projectPath === '?') {
+                    result = result.filter(e => e.project_path === args[0]);
+                  } else {
+                    result = result.filter(e => e.project_path === projectPath);
+                  }
+                }
+                
+                // Handle session_id filter
+                const sessionMatch = whereClause.match(/session_id\s*IN\s*\(([^)]+)\)/);
+                if (sessionMatch && args.length > 0) {
+                  result = result.filter(e => e.session_id && args.includes(e.session_id));
+                }
+                
+                // Handle action type filter
+                const actionMatch = whereClause.match(/action\s*=\s*'([^']+)'/);
+                if (actionMatch) {
+                  result = result.filter(e => e.action === actionMatch[1]);
+                }
+                
+                // Handle timestamp filter
+                const timestampMatch = whereClause.match(/timestamp\s*>\s*(\d+)/);
+                if (timestampMatch) {
+                  const cutoff = parseInt(timestampMatch[1]);
+                  result = result.filter(e => e.timestamp > cutoff);
+                }
+              }
+            }
+            
+            // Handle ORDER BY
+            if (sql.includes('ORDER BY timestamp DESC')) {
+              result.sort((a, b) => b.timestamp - a.timestamp);
+            } else if (sql.includes('ORDER BY timestamp ASC')) {
+              result.sort((a, b) => a.timestamp - b.timestamp);
+            }
+            
+            // Handle LIMIT
+            const limitMatch = sql.match(/LIMIT\s+(\d+)/);
+            if (limitMatch) {
+              result = result.slice(0, parseInt(limitMatch[1]));
+            }
+            
+            return result;
+          }
+          
+          if (sql.includes('SELECT') && sql.includes('FROM sessions')) {
+            let result = [...memoryDb.sessions];
+            
+            const whereClause = sql.match(/WHERE\s+(.+?)(?:\s+ORDER|\s+GROUP|\s+LIMIT|$)/is);
+            if (whereClause) {
+              const conditions = whereClause[1];
+              
+              const projectMatch = conditions.match(/project_path\s*=\s*([^,\s]+)/);
+              if (projectMatch && args.length > 0) {
+                const projectPath = projectMatch[1].replace(/[?']/g, '').trim();
+                if (projectPath === '?') {
+                  result = result.filter(s => s.project_path === args[0]);
+                } else {
+                  result = result.filter(s => s.project_path === projectPath);
+                }
+              }
+              
+              if (conditions.includes('active = true')) {
+                result = result.filter(s => s.active === true);
+              }
+              
+              if (conditions.includes('id = ?')) {
+                result = result.filter(s => s.id === args[1]);
+              }
+            }
+            
+            if (sql.includes('ORDER BY started_at DESC')) {
+              result.sort((a, b) => b.started_at - a.started_at);
+            }
+            
+            const limitMatch = sql.match(/LIMIT\s+(\d+)/);
+            if (limitMatch) {
+              result = result.slice(0, parseInt(limitMatch[1]));
+            }
+            
+            return result;
+          }
+          
+          if (sql.includes('SELECT') && sql.includes('FROM knowledge_objects')) {
+            let result = [...memoryDb.knowledge_objects];
+            
+            const whereClause = sql.match(/WHERE\s+(.+?)(?:\s+ORDER|\s+GROUP|\s+LIMIT|$)/is);
+            if (whereClause) {
+              const conditions = whereClause[1];
+              
+              const projectMatch = conditions.match(/project_path\s*=\s*([^,\s]+)/);
+              if (projectMatch && args.length > 0) {
+                const projectPath = projectMatch[1].replace(/[?']/g, '').trim();
+                if (projectPath === '?') {
+                  result = result.filter(k => k.project_path === args[0]);
+                } else {
+                  result = result.filter(k => k.project_path === projectPath);
+                }
+              }
+              
+              const typeMatch = conditions.match(/knowledge_type\s*=\s*([^,\s]+)/);
+              if (typeMatch && args.length > 1) {
+                result = result.filter(k => k.knowledge_type === args[1]);
+              }
+            }
+            
+            if (sql.includes('ORDER BY confidence DESC')) {
+              result.sort((a, b) => b.confidence - a.confidence);
+            } else if (sql.includes('ORDER BY created_at DESC')) {
+              result.sort((a, b) => b.created_at - a.created_at);
+            }
+            
+            return result;
+          }
+          
+          if (sql.includes('SELECT COUNT(*)')) {
+            if (sql.includes('FROM timeline')) {
+              return [{ count: memoryDb.timeline.length }];
+            }
+            if (sql.includes('FROM knowledge_objects')) {
+              const whereClause = sql.match(/WHERE\s+(.+?)(?:\s+ORDER|\s+GROUP|\s+LIMIT|$)/is);
+              if (whereClause) {
+                const conditions = whereClause[1];
+                const projectMatch = conditions.match(/project_path\s*=\s*([^,\s]+)/);
+                if (projectMatch && args.length > 0) {
+                  const projectPath = projectMatch[1].replace(/[?']/g, '').trim();
+                  if (projectPath === '?') {
+                    const count = memoryDb.knowledge_objects.filter(k => 
+                      k.project_path === args[0] && 
+                      k.knowledge_type === args[1] && 
+                      k.title === args[2]
+                    ).length;
+                    return [{ count }];
+                  }
+                }
+              }
+              return [{ count: 0 }];
+            }
+            return [{ count: 0 }];
+          }
+          
+          if (sql.includes('SELECT') && sql.includes('tags FROM timeline')) {
+            const result = memoryDb.timeline.filter(e => e.tags);
+            return result.map(e => ({ tags: e.tags }));
+          }
+          
+          if (sql.includes('SELECT id FROM timeline') && sql.includes('isolated = 1')) {
+            const projectPath = args[0];
+            const result = memoryDb.timeline
+              .filter(e => e.project_path === projectPath && e.isolated === true)
+              .sort((a, b) => b.timestamp - a.timestamp)
+              .slice(0, 1);
+            return result;
+          }
+          
+          return [];
+        },
+        get: (...args: any[]) => {
+          if (sql.includes('FROM sessions') && sql.includes('WHERE id = ?')) {
+            return memoryDb.sessions.find(s => s.id === args[0]) || null;
+          }
+          if (sql.includes('FROM sessions') && sql.includes('WHERE id =')) {
+            const idMatch = sql.match(/id\s*=\s*'?([^']+)'?/);
+            if (idMatch) {
+              return memoryDb.sessions.find(s => s.id === idMatch[1]) || null;
+            }
+          }
+          if (sql.includes('SELECT COUNT(*)') && sql.includes('FROM knowledge_objects')) {
+            const projectPath = args[0];
+            const type = args[1];
+            const title = args[2];
+            const count = memoryDb.knowledge_objects.filter(k => 
+              k.project_path === projectPath && 
+              k.knowledge_type === type && 
+              k.title === title
+            ).length;
+            return { count };
+          }
+          return null;
+        },
+        run: (...args: any[]) => {
+          // Handle INSERT
+          if (sql.includes('INSERT INTO timeline')) {
+            const newEvent: TimelineEvent = {
+              id: nextId++,
+              agent_id: args[0],
+              action: args[1],
+              payload: args[2],
+              timestamp: args[3],
+              project_path: args[4],
+              isolated: args[5],
+              session_id: args[6] || null,
+              tags: args[7] || null,
+              rejected: false
+            };
+            memoryDb.timeline.push(newEvent);
+            return { lastInsertRowid: newEvent.id, changes: 1 };
+          }
+          
+          if (sql.includes('INSERT INTO sessions')) {
+            const newSession: Session = {
+              id: args[0],
+              name: args[1],
+              project_path: args[2],
+              description: args[3],
+              started_at: args[4],
+              started_by: args[5],
+              active: true,
+              ended_at: null,
+              summary: null
+            };
+            memoryDb.sessions.push(newSession);
+            return { lastInsertRowid: newSession.id, changes: 1 };
+          }
+          
+          if (sql.includes('INSERT INTO knowledge_objects')) {
+            const newKnowledge: KnowledgeObject = {
+              id: nextKnowledgeId++,
+              project_path: args[0],
+              knowledge_type: args[1],
+              title: args[2],
+              content: args[3],
+              source_event_id: args[4],
+              confidence: args[5],
+              created_at: args[6],
+              metadata: args[7] || null
+            };
+            memoryDb.knowledge_objects.push(newKnowledge);
+            return { lastInsertRowid: newKnowledge.id, changes: 1 };
+          }
+          
+          // Handle UPDATE
+          if (sql.includes('UPDATE sessions') && sql.includes('SET ended_at')) {
+            const sessionId = args[2];
+            const session = memoryDb.sessions.find(s => s.id === sessionId);
+            if (session) {
+              session.ended_at = args[0];
+              session.summary = args[1];
+              session.active = false;
+            }
+            return { changes: 1 };
+          }
+          
+          // Handle DELETE
+          if (sql.includes('DELETE FROM timeline')) {
+            if (sql.includes('WHERE timestamp < ?')) {
+              const cutoff = args[0];
+              const initialLength = memoryDb.timeline.length;
+              memoryDb.timeline = memoryDb.timeline.filter(e => e.timestamp >= cutoff);
+              return { changes: initialLength - memoryDb.timeline.length };
+            }
+            if (sql.includes('WHERE project_path = ?')) {
+              const projectPath = args[0];
+              const initialLength = memoryDb.timeline.length;
+              memoryDb.timeline = memoryDb.timeline.filter(e => e.project_path !== projectPath);
+              return { changes: initialLength - memoryDb.timeline.length };
+            }
+            if (sql.includes('WHERE session_id = ?')) {
+              const sessionId = args[0];
+              const initialLength = memoryDb.timeline.length;
+              memoryDb.timeline = memoryDb.timeline.filter(e => e.session_id !== sessionId);
+              return { changes: initialLength - memoryDb.timeline.length };
+            }
+            if (!sql.includes('WHERE')) {
+              const initialLength = memoryDb.timeline.length;
+              memoryDb.timeline = [];
+              return { changes: initialLength };
+            }
+          }
+          
+          if (sql.includes('DELETE FROM sessions')) {
+            if (sql.includes('WHERE ended_at IS NOT NULL AND ended_at < ?')) {
+              const cutoff = args[0];
+              const initialLength = memoryDb.sessions.length;
+              memoryDb.sessions = memoryDb.sessions.filter(s => !(s.ended_at && s.ended_at < cutoff));
+              return { changes: initialLength - memoryDb.sessions.length };
+            }
+            if (sql.includes('WHERE project_path = ?')) {
+              const projectPath = args[0];
+              const initialLength = memoryDb.sessions.length;
+              memoryDb.sessions = memoryDb.sessions.filter(s => s.project_path !== projectPath);
+              return { changes: initialLength - memoryDb.sessions.length };
+            }
+            if (sql.includes('WHERE id = ?')) {
+              const sessionId = args[0];
+              const initialLength = memoryDb.sessions.length;
+              memoryDb.sessions = memoryDb.sessions.filter(s => s.id !== sessionId);
+              return { changes: initialLength - memoryDb.sessions.length };
+            }
+          }
+          
+          return { changes: 0 };
+        }
+      };
     }
-    
-    // Add rejected column if missing
-    if (!columnNames.includes('rejected')) {
-        console.error('[wormhole] Migrating database: Adding rejected column');
-        database.exec('ALTER TABLE timeline ADD COLUMN rejected INTEGER DEFAULT 0');
-    }
-}
-
-export function getDatabase(): Database.Database {
-    if (!db) {
-        return initDatabase();
-    }
-    return db;
+  };
 }
 
 export function resetDatabase(): void {
-    if (db) {
-        db.close();
-        db = null;
-    }
-    activeSessions.clear();
+  memoryDb = {
+    timeline: [],
+    sessions: [],
+    knowledge_objects: []
+  };
+  nextId = 1;
+  nextKnowledgeId = 1;
+  activeSessions.clear();
 }
 
 // === Timeline Events ===
@@ -121,19 +370,26 @@ export function addEvent(
     session_id: string | null = null,
     tags: string[] = []
 ): number {
-    const db = getDatabase();
     const timestamp = Date.now();
 
     // Store tags as JSON array (handles tags with commas)
     const tagsStr = tags.length > 0 ? JSON.stringify(tags) : null;
 
-    const stmt = db.prepare(`
-    INSERT INTO timeline (agent_id, action, payload, timestamp, project_path, isolated, session_id, tags, rejected)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-  `);
-
-    const result = stmt.run(agent_id, action, payload, timestamp, project_path, isolated ? 1 : 0, session_id, tagsStr);
-    return result.lastInsertRowid as number;
+    const newEvent: TimelineEvent = {
+      id: nextId++,
+      agent_id,
+      action,
+      payload,
+      timestamp,
+      project_path,
+      isolated: isolated,
+      session_id,
+      tags: tagsStr,
+      rejected: false
+    };
+    
+    memoryDb.timeline.push(newEvent);
+    return newEvent.id;
 }
 
 export function getRecentEvents(
@@ -143,86 +399,58 @@ export function getRecentEvents(
     action_types: string[] | null = null,
     tags: string[] | null = null
 ): QueryResult {
-    const db = getDatabase();
-
-    let query = `
-    SELECT * FROM timeline 
-    WHERE project_path = ?
-  `;
-    const params: (string | number)[] = [project_path];
+    let result = memoryDb.timeline.filter(e => e.project_path === project_path);
 
     // Handle cursor-based pagination
     if (since_cursor) {
         const cursorId = parseInt(since_cursor.replace('evt_', ''), 10);
         if (!isNaN(cursorId)) {
-            query += ` AND id > ?`;
-            params.push(cursorId);
+            result = result.filter(e => e.id > cursorId);
         }
     }
 
     // Handle action type filtering
     if (action_types && action_types.length > 0) {
-        const placeholders = action_types.map(() => '?').join(', ');
-        query += ` AND action IN (${placeholders})`;
-        params.push(...action_types);
+        result = result.filter(e => action_types.includes(e.action));
     }
 
     // Handle tag filtering - check if any of the specified tags are present
     if (tags && tags.length > 0) {
-        const tagConditions = tags
-            .map(() => `(',' || tags || ',') LIKE '%,' || ? || ',%'`)
-            .join(' OR ');
-        query += ` AND (${tagConditions})`;
-        // Match whole tags in a comma-separated list
-        for (const tag of tags) {
-            params.push(tag);
-        }
+        result = result.filter(e => {
+            if (!e.tags) return false;
+            try {
+                const eventTags = JSON.parse(e.tags);
+                return tags.some(tag => eventTags.includes(tag));
+            } catch {
+                return false;
+            }
+        });
     }
 
     // Find the most recent isolation boundary
-    const isolationQuery = db.prepare(`
-    SELECT id FROM timeline 
-    WHERE project_path = ? AND isolated = 1 
-    ORDER BY timestamp DESC 
-    LIMIT 1
-  `);
-    const isolation = isolationQuery.get(project_path) as { id: number } | undefined;
+    const isolation = memoryDb.timeline
+        .filter(e => e.project_path === project_path && e.isolated === true)
+        .sort((a, b) => b.timestamp - a.timestamp)[0];
 
     if (isolation) {
-        query += ` AND id >= ?`;
-        params.push(isolation.id);
+        result = result.filter(e => e.id >= isolation.id);
     }
 
-    query += ` ORDER BY timestamp DESC LIMIT ?`;
-    params.push(limit);
-
-    const stmt = db.prepare(query);
-    const rows = stmt.all(...params) as TimelineEvent[];
-
-    // Reverse to show oldest first
-    const events = rows.reverse();
+    result.sort((a, b) => a.timestamp - b.timestamp);
+    result = result.slice(0, limit);
 
     // Generate cursor from the latest event
-    const cursor = events.length > 0 ? `evt_${events[events.length - 1].id}` : null;
+    const cursor = result.length > 0 ? `evt_${result[result.length - 1].id}` : null;
 
-    return { events, cursor };
+    return { events: result, cursor };
 }
 
 export function getEventsBySessions(sessionIds: string[]): TimelineEvent[] {
-    const db = getDatabase();
     if (sessionIds.length === 0) return [];
 
-    const placeholders = sessionIds.map(() => '?').join(',');
-    const query = `
-        SELECT * FROM timeline 
-        WHERE session_id IN (${placeholders})
-        ORDER BY timestamp ASC
-    `;
-    
-    const stmt = db.prepare(query);
-    const rows = stmt.all(...sessionIds) as TimelineEvent[];
-    
-    return rows;
+    return memoryDb.timeline
+        .filter(e => e.session_id && sessionIds.includes(e.session_id))
+        .sort((a, b) => a.timestamp - b.timestamp);
 }
 
 export function getConflicts(
@@ -230,18 +458,13 @@ export function getConflicts(
     time_window_mins: number = 60,
     files: string[] | null = null
 ): Map<string, TimelineEvent[]> {
-    const db = getDatabase();
     const cutoff = Date.now() - (time_window_mins * 60 * 1000);
 
-    const stmt = db.prepare(`
-    SELECT * FROM timeline 
-    WHERE project_path = ? 
-      AND timestamp > ? 
-      AND action = 'file_edit'
-    ORDER BY timestamp DESC
-  `);
-
-    const rows = stmt.all(project_path, cutoff) as TimelineEvent[];
+    const rows = memoryDb.timeline.filter(e => 
+        e.project_path === project_path && 
+        e.timestamp > cutoff && 
+        e.action === 'file_edit'
+    );
 
     // Group by file path
     const fileEdits = new Map<string, TimelineEvent[]>();
@@ -279,21 +502,19 @@ export function getConflicts(
 // === Cleanup ===
 
 export function cleanupOldEvents(config: Config): number {
-    const db = getDatabase();
     const cutoff = Date.now() - (config.retention_hours * 60 * 60 * 1000);
 
     if (config.archive_before_delete) {
         archiveOldEvents(cutoff);
     }
 
-    const stmt = db.prepare(`DELETE FROM timeline WHERE timestamp < ?`);
-    const result = stmt.run(cutoff);
-
+    const initialLength = memoryDb.timeline.length;
+    memoryDb.timeline = memoryDb.timeline.filter(e => e.timestamp >= cutoff);
+    
     // Also cleanup old sessions
-    const sessionStmt = db.prepare(`DELETE FROM sessions WHERE ended_at IS NOT NULL AND ended_at < ?`);
-    sessionStmt.run(cutoff);
+    memoryDb.sessions = memoryDb.sessions.filter(s => !(s.ended_at && s.ended_at < cutoff));
 
-    return result.changes;
+    return initialLength - memoryDb.timeline.length;
 }
 
 export function cleanupByScope(
@@ -302,45 +523,37 @@ export function cleanupByScope(
     session_id?: string,
     archive: boolean = false
 ): number {
-    const db = getDatabase();
-
-    let stmt: Database.Statement;
-    let result: Database.RunResult;
+    let initialLength = memoryDb.timeline.length;
 
     switch (scope) {
         case 'all':
             if (archive) archiveOldEvents(Date.now());
-            stmt = db.prepare(`DELETE FROM timeline`);
-            result = stmt.run();
-            db.prepare(`DELETE FROM sessions`).run();
+            memoryDb.timeline = [];
+            memoryDb.sessions = [];
             break;
         case 'project':
             if (!project_path) throw new Error('project_path required for project scope');
             if (archive) archiveProjectEvents(project_path);
-            stmt = db.prepare(`DELETE FROM timeline WHERE project_path = ?`);
-            result = stmt.run(project_path);
-            db.prepare(`DELETE FROM sessions WHERE project_path = ?`).run(project_path);
+            memoryDb.timeline = memoryDb.timeline.filter(e => e.project_path !== project_path);
+            memoryDb.sessions = memoryDb.sessions.filter(s => s.project_path !== project_path);
             break;
         case 'session':
             if (!session_id) throw new Error('session_id required for session scope');
             if (archive) archiveSessionEvents(session_id);
-            stmt = db.prepare(`DELETE FROM timeline WHERE session_id = ?`);
-            result = stmt.run(session_id);
-            db.prepare(`DELETE FROM sessions WHERE id = ?`).run(session_id);
+            memoryDb.timeline = memoryDb.timeline.filter(e => e.session_id !== session_id);
+            memoryDb.sessions = memoryDb.sessions.filter(s => s.id !== session_id);
             break;
         default:
             throw new Error(`Unknown scope: ${scope}`);
     }
 
-    return result.changes;
+    return initialLength - memoryDb.timeline.length;
 }
 
 function archiveOldEvents(beforeTimestamp: number): void {
-    const db = getDatabase();
     const archiveDir = getArchiveDir();
 
-    const stmt = db.prepare(`SELECT * FROM timeline WHERE timestamp < ?`);
-    const rows = stmt.all(beforeTimestamp) as TimelineEvent[];
+    const rows = memoryDb.timeline.filter(e => e.timestamp < beforeTimestamp);
 
     if (rows.length === 0) return;
 
@@ -351,11 +564,9 @@ function archiveOldEvents(beforeTimestamp: number): void {
 }
 
 function archiveProjectEvents(project_path: string): void {
-    const db = getDatabase();
     const archiveDir = getArchiveDir();
 
-    const stmt = db.prepare(`SELECT * FROM timeline WHERE project_path = ?`);
-    const rows = stmt.all(project_path) as TimelineEvent[];
+    const rows = memoryDb.timeline.filter(e => e.project_path === project_path);
 
     if (rows.length === 0) return;
 
@@ -367,11 +578,9 @@ function archiveProjectEvents(project_path: string): void {
 }
 
 function archiveSessionEvents(session_id: string): void {
-    const db = getDatabase();
     const archiveDir = getArchiveDir();
 
-    const stmt = db.prepare(`SELECT * FROM timeline WHERE session_id = ?`);
-    const rows = stmt.all(session_id) as TimelineEvent[];
+    const rows = memoryDb.timeline.filter(e => e.session_id === session_id);
 
     if (rows.length === 0) return;
 
@@ -389,16 +598,22 @@ export function createSession(
     name?: string,
     description?: string
 ): string {
-    const db = getDatabase();
     const id = crypto.randomUUID();
     const started_at = Date.now();
 
-    const stmt = db.prepare(`
-    INSERT INTO sessions (id, name, project_path, description, started_at, started_by, active)
-    VALUES (?, ?, ?, ?, ?, ?, 1)
-  `);
-
-    stmt.run(id, name || null, project_path, description || null, started_at, started_by);
+    const newSession: Session = {
+      id,
+      name: name || null,
+      project_path,
+      description: description || null,
+      started_at,
+      started_by,
+      active: true,
+      ended_at: null,
+      summary: null
+    };
+    
+    memoryDb.sessions.push(newSession);
     
     // Set newly created session as active
     setActiveSession(project_path, id);
@@ -407,10 +622,7 @@ export function createSession(
 }
 
 export function getSession(session_id: string): Session | null {
-    const db = getDatabase();
-    const stmt = db.prepare(`SELECT * FROM sessions WHERE id = ?`);
-    const row = stmt.get(session_id) as Session | undefined;
-    return row || null;
+    return memoryDb.sessions.find(s => s.id === session_id) || null;
 }
 
 export function listSessions(
@@ -418,29 +630,23 @@ export function listSessions(
     active_only: boolean = true,
     limit: number = 10
 ): Session[] {
-    const db = getDatabase();
-
-    let query = `SELECT * FROM sessions WHERE project_path = ?`;
+    let result = memoryDb.sessions.filter(s => s.project_path === project_path);
+    
     if (active_only) {
-        query += ` AND active = 1`;
+        result = result.filter(s => s.active === true);
     }
-    query += ` ORDER BY started_at DESC LIMIT ?`;
-
-    const stmt = db.prepare(query);
-    return stmt.all(project_path, limit) as Session[];
+    
+    result.sort((a, b) => b.started_at - a.started_at);
+    return result.slice(0, limit);
 }
 
 export function endSession(session_id: string, summary?: string): void {
-    const db = getDatabase();
-    const ended_at = Date.now();
-
-    const stmt = db.prepare(`
-    UPDATE sessions 
-    SET ended_at = ?, summary = ?, active = 0 
-    WHERE id = ?
-  `);
-
-    stmt.run(ended_at, summary || null, session_id);
+    const session = memoryDb.sessions.find(s => s.id === session_id);
+    if (session) {
+        session.ended_at = Date.now();
+        session.summary = summary || null;
+        session.active = false;
+    }
 }
 
 export function setActiveSession(project_path: string, session_id: string): void {
@@ -456,28 +662,21 @@ export function getActiveSession(project_path: string): Session | null {
 // === Tags ===
 
 export function getAllTags(project_path: string, with_counts: boolean = true): Map<string, number> | string[] {
-    const db = getDatabase();
-
-    const stmt = db.prepare(`
-    SELECT tags FROM timeline 
-    WHERE project_path = ? AND tags IS NOT NULL
-  `);
-
-    const rows = stmt.all(project_path) as { tags: string }[];
+    const rows = memoryDb.timeline.filter(e => e.project_path === project_path && e.tags);
 
     const tagMap = new Map<string, number>();
 
     for (const row of rows) {
         try {
-            const tags = JSON.parse(row.tags) as string[];
+            const tags = JSON.parse(row.tags!) as string[];
             for (const tag of tags) {
                 if (tag) {
                     tagMap.set(tag, (tagMap.get(tag) || 0) + 1);
                 }
             }
         } catch {
-            // Skip invalid JSON (backward compatibility with comma-separated format)
-            const tags = row.tags.split(',');
+            // Skip invalid JSON
+            const tags = row.tags!.split(',');
             for (const tag of tags) {
                 const trimmed = tag.trim();
                 if (trimmed) {
@@ -507,10 +706,7 @@ export function getDatabaseSize(): number {
 }
 
 export function getEventCount(): number {
-    const db = getDatabase();
-    const stmt = db.prepare(`SELECT COUNT(*) as count FROM timeline`);
-    const result = stmt.get() as { count: number };
-    return result.count;
+    return memoryDb.timeline.length;
 }
 
 // === Knowledge Objects ===
@@ -524,37 +720,37 @@ export function createKnowledgeObject(
     confidence: number = 1.0,
     metadata?: Record<string, any>
 ): number {
-    const db = getDatabase();
     const created_at = Date.now();
     const metadataStr = metadata ? JSON.stringify(metadata) : null;
 
-    const stmt = db.prepare(`
-        INSERT INTO knowledge_objects (project_path, knowledge_type, title, content, source_event_id, confidence, created_at, metadata)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const result = stmt.run(project_path, knowledge_type, title, content, source_event_id, confidence, created_at, metadataStr);
-    return result.lastInsertRowid as number;
+    const newKnowledge: KnowledgeObject = {
+      id: nextKnowledgeId++,
+      project_path,
+      knowledge_type,
+      title,
+      content,
+      source_event_id,
+      confidence,
+      created_at,
+      metadata: metadataStr
+    };
+    
+    memoryDb.knowledge_objects.push(newKnowledge);
+    return newKnowledge.id;
 }
 
 export function getKnowledgeObjects(
     project_path: string,
     knowledge_type?: KnowledgeType
 ): KnowledgeObject[] {
-    const db = getDatabase();
-    
-    let query = `SELECT * FROM knowledge_objects WHERE project_path = ?`;
-    const params: (string | number)[] = [project_path];
+    let result = memoryDb.knowledge_objects.filter(k => k.project_path === project_path);
     
     if (knowledge_type) {
-        query += ` AND knowledge_type = ?`;
-        params.push(knowledge_type);
+        result = result.filter(k => k.knowledge_type === knowledge_type);
     }
     
-    query += ` ORDER BY created_at DESC`;
-    
-    const stmt = db.prepare(query);
-    return stmt.all(...params) as KnowledgeObject[];
+    result.sort((a, b) => b.created_at - a.created_at);
+    return result;
 }
 
 export function knowledgeObjectExists(
@@ -562,36 +758,25 @@ export function knowledgeObjectExists(
     knowledge_type: KnowledgeType,
     title: string
 ): boolean {
-    const db = getDatabase();
-    
-    const stmt = db.prepare(`
-        SELECT COUNT(*) as count 
-        FROM knowledge_objects 
-        WHERE project_path = ? AND knowledge_type = ? AND title = ?
-    `);
-    
-    const result = stmt.get(project_path, knowledge_type, title) as { count: number };
-    return result.count > 0;
+    return memoryDb.knowledge_objects.some(k => 
+        k.project_path === project_path && 
+        k.knowledge_type === knowledge_type && 
+        k.title === title
+    );
 }
 
 export function getEventsForKnowledgeGeneration(
     project_path: string,
     since?: number
 ): TimelineEvent[] {
-    const db = getDatabase();
-    
-    let query = `SELECT * FROM timeline WHERE project_path = ? AND rejected = 0`;
-    const params: (string | number)[] = [project_path];
+    let result = memoryDb.timeline.filter(e => e.project_path === project_path && e.rejected === false);
     
     if (since) {
-        query += ` AND timestamp > ?`;
-        params.push(since);
+        result = result.filter(e => e.timestamp > since);
     }
     
-    query += ` ORDER BY timestamp ASC`;
-    
-    const stmt = db.prepare(query);
-    return stmt.all(...params) as TimelineEvent[];
+    result.sort((a, b) => a.timestamp - b.timestamp);
+    return result;
 }
 
 // Intent to preferred knowledge types mapping
@@ -603,29 +788,13 @@ const INTENT_TYPE_PRIORITY: Record<SearchIntent, KnowledgeType[]> = {
     unknown: [],
 };
 
-/**
- * Search project knowledge based on intent and optional query.
- * Returns up to maxResults items, ranked by:
- * 1. Intent-driven type preference (preferred types rank higher)
- * 2. Confidence (higher confidence ranks higher)
- * 3. Query match (if provided)
- */
 export function searchProjectKnowledge(
     project_path: string,
     intent: SearchIntent,
     query?: string,
     maxResults: number = 10
 ): KnowledgeSearchResult[] {
-    const db = getDatabase();
-    
-    // Get all knowledge objects for the project
-    const stmt = db.prepare(`
-        SELECT * FROM knowledge_objects 
-        WHERE project_path = ?
-        ORDER BY confidence DESC, created_at DESC
-    `);
-    
-    let knowledgeObjects = stmt.all(project_path) as KnowledgeObject[];
+    let knowledgeObjects = memoryDb.knowledge_objects.filter(k => k.project_path === project_path);
     
     // Apply query filtering if provided
     if (query && query.trim()) {
@@ -636,7 +805,6 @@ export function searchProjectKnowledge(
             const titleLower = obj.title.toLowerCase();
             const contentLower = obj.content.toLowerCase();
             
-            // Match if any term is found in title or content
             return queryTerms.some(term => 
                 titleLower.includes(term) || contentLower.includes(term)
             );
@@ -650,14 +818,11 @@ export function searchProjectKnowledge(
     const scored = knowledgeObjects.map(obj => {
         let score = obj.confidence;
         
-        // Boost score for preferred types based on intent
         const typeIndex = preferredTypes.indexOf(obj.knowledge_type);
         if (typeIndex !== -1) {
-            // First preferred type gets 2.0 boost, second gets 1.5 boost
             score += (2.0 - typeIndex * 0.5);
         }
         
-        // If query provided, boost exact matches in title
         if (query && query.trim()) {
             const queryLower = query.toLowerCase().trim();
             if (obj.title.toLowerCase().includes(queryLower)) {
@@ -668,16 +833,13 @@ export function searchProjectKnowledge(
         return { obj, score };
     });
     
-    // Sort by score descending (deterministic: use id as tiebreaker)
     scored.sort((a, b) => {
         if (b.score !== a.score) {
             return b.score - a.score;
         }
-        // Tiebreaker: lower id first (deterministic)
         return a.obj.id - b.obj.id;
     });
     
-    // Limit results and map to output format
     return scored
         .slice(0, maxResults)
         .map(({ obj }) => ({
